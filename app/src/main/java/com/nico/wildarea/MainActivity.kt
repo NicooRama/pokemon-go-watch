@@ -1,6 +1,10 @@
 package com.nico.wildarea
 
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.MotionEvent
+import android.view.WindowManager
 import android.view.HapticFeedbackConstants
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -42,12 +46,73 @@ import androidx.wear.compose.material.MaterialTheme
 import androidx.wear.compose.material.Text
 import kotlinx.coroutines.launch
 import java.time.LocalDate
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.draw.alpha
 import kotlin.math.abs
 
 class MainActivity : ComponentActivity() {
+    /**
+     * El Galaxy Watch no le da modo ambient a la app (onEnterAmbient nunca llega), así que vuelve
+     * a la esfera cuando se apaga la pantalla. En vez de eso: la pantalla queda encendida mientras
+     * la app está abierta, y tras [DIM_AFTER_MS] sin tocar nada se atenúa (brillo mínimo, fondo
+     * negro). Tocar la pantalla o girar el bisel la reactiva. Tras [RELEASE_AFTER_MS] sin uso se
+     * libera el bloqueo y el reloj se apaga solo, para no vaciar la batería si queda olvidada.
+     */
+    private var dimmed by mutableStateOf(false)
+    private val handler = Handler(Looper.getMainLooper())
+    private val dim = Runnable { applyDim(true) }
+    private val release = Runnable { window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { MaterialTheme { EventPager() } }
+        setContent { MaterialTheme { EventPager(dimmed) } }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        onUserActivity()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        handler.removeCallbacks(dim)
+        handler.removeCallbacks(release)
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        onUserActivity()
+        return super.dispatchTouchEvent(ev)
+    }
+
+    // El bisel llega como evento genérico (rotary), no como touch.
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        onUserActivity()
+        return super.dispatchGenericMotionEvent(ev)
+    }
+
+    private fun onUserActivity() {
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        applyDim(false)
+        handler.removeCallbacks(dim)
+        handler.removeCallbacks(release)
+        handler.postDelayed(dim, DIM_AFTER_MS)
+        handler.postDelayed(release, RELEASE_AFTER_MS)
+    }
+
+    private fun applyDim(value: Boolean) {
+        if (dimmed == value) return
+        dimmed = value
+        window.attributes = window.attributes.apply {
+            screenBrightness = if (value) DIM_BRIGHTNESS else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        }
+    }
+
+    private companion object {
+        const val DIM_AFTER_MS = 15_000L
+        const val RELEASE_AFTER_MS = 10 * 60_000L
+        const val DIM_BRIGHTNESS = 0.02f
     }
 }
 
@@ -55,7 +120,7 @@ class MainActivity : ComponentActivity() {
 private const val ROTARY_THRESHOLD = 30f
 
 @Composable
-private fun EventPager() {
+private fun EventPager(dimmed: Boolean) {
     val entries = remember { entriesForToday() }
     val pager = rememberPagerState { entries.size }
     val scope = rememberCoroutineScope()
@@ -86,7 +151,7 @@ private fun EventPager() {
             .focusRequester(focus)
             .focusable(),
     ) { page ->
-        EntryScreen(entries[page], page + 1, entries.size)
+        EntryScreen(entries[page], page + 1, entries.size, dimmed)
     }
 }
 
@@ -99,12 +164,18 @@ private fun entriesForToday(): List<Entry> {
 private val SUNDAY: LocalDate = LocalDate.of(2026, 11, 15)
 
 @Composable
-private fun EntryScreen(entry: Entry, position: Int, total: Int) {
+private fun EntryScreen(entry: Entry, position: Int, total: Int, dimmed: Boolean) {
     val accent = Color(entry.color)
+    // En dimmed: fondo negro puro y la imagen atenuada, para cuidar batería y la pantalla OLED.
+    val background = if (dimmed) {
+        Brush.linearGradient(listOf(Color.Black, Color.Black))
+    } else {
+        Brush.radialGradient(listOf(accent.copy(alpha = 0.22f), Color.Black))
+    }
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Brush.radialGradient(listOf(accent.copy(alpha = 0.22f), Color.Black))),
+            .background(background),
         contentAlignment = Alignment.Center,
     ) {
         Column(
@@ -115,7 +186,7 @@ private fun EntryScreen(entry: Entry, position: Int, total: Int) {
             Image(
                 painter = painterResource(entry.image),
                 contentDescription = entry.name,
-                modifier = Modifier.size(72.dp),
+                modifier = Modifier.size(72.dp).alpha(if (dimmed) 0.45f else 1f),
             )
             Text(
                 text = entry.name,
